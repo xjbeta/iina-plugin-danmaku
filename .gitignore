@@ -141,3 +141,6 @@ temp/
 # End of https://www.gitignore.io/api/macos,yarn,node
 .vscode
 iptv.js
+
+# Project knowledge base (independent git repo)
+_knowledge/
