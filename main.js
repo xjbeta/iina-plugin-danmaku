@@ -8,7 +8,6 @@ const { core, console, event, mpv, http, menu, overlay, preferences, utils, file
 
 const instanceID = (Math.random() + 1).toString(36).substring(3);
 
-let iinaPlusArgsKey = 'iinaPlusArgs=';
 var iinaPlusOpts;
 var optsParsed = false;
 
@@ -43,10 +42,10 @@ function hexToString(hex) {
     return decodeURIComponent('%' + hex.match(/.{1,2}/g).join('%'));
 };
 
+// End of file only: no request is in flight for this file any more, so the
+// site Referer can be dropped.
 function removeOpts() {
-    print('remove parsed opts');
     mpv.set('referrer', '');
-    mpv.set('script-opts', '');
 };
 
 // ---------------------------------------------------------------------------
@@ -101,69 +100,67 @@ function isIinaPlusHexPayload(payload) {
     return !!payload && payload.length % 2 === 0 && /^[0-9a-fA-F]+$/.test(payload);
 }
 
-function readIinaPlusValue() {
-    let referrerHex = mpv.getString('referrer');
-    if (referrerHex) {
-        if (isIinaPlusHexPayload(referrerHex)) {
-            return iinaPlusArgsKey + referrerHex;
-        }
-        // leave the dirty value untouched — it is the site Referer the main file needs
+// The player URL is http://127.0.0.1:<port>/video.mp4?id=<uuid>. Ask the same
+// local server that serves the endpoint for the payload; no payload ever
+// travels in the URL, mpv options, or the media request.
+function endpointArgsInfo(url) {
+    let m = /^https?:\/\/127\.0\.0\.1:(\d+)\/video\.mp4(?:\?|$)/.exec(url || '');
+    if (!m) {
         return undefined;
     }
-    let fromScriptOpts = mpv.getString('script-opts')?.split(',').find(s => s.startsWith(iinaPlusArgsKey));
-    if (!fromScriptOpts) {
+    let idm = /[?&]id=([^&]+)/.exec(url);
+    if (!idm) {
         return undefined;
     }
-    if (!isIinaPlusHexPayload(fromScriptOpts.substring(iinaPlusArgsKey.length))) {
-        return undefined;
-    }
-    return fromScriptOpts;
+    return { 'port': m[1], 'id': decodeURIComponent(idm[1]) };
 }
 
-function decodeIinaPlusValue(iinaPlusValue) {
-    return JSON.parse(hexToString(iinaPlusValue.substring(iinaPlusArgsKey.length)));
+function withTimeout(promise, ms) {
+    return Promise.race([
+        promise,
+        new Promise(function (resolve) {
+            setTimeout(function () { resolve(undefined); }, ms);
+        })
+    ]);
 }
 
-function markIinaPlusArgsConsumed() {
-    optsParsed = true;
-    removeOpts();
-}
-
-// main-thread path: parse and consume; the hook's read-only probe is peekIinaPlusArgs
-function consumeIinaPlusArgs() {
-    let iinaPlusValue = readIinaPlusValue();
-    if (!iinaPlusValue) {
+async function fetchEndpointIinaPlusValue(url) {
+    let info = endpointArgsInfo(url);
+    if (!info) {
         return undefined;
     }
-
-    // parse failure degrades to "absent"; consume only on success, leave channels untouched on failure
-    let opts;
+    let u = 'http://127.0.0.1:' + info.port + '/init';
     try {
-        opts = decodeIinaPlusValue(iinaPlusValue);
+        let response = await withTimeout(iina.http.get(u, { params: { 'id': info.id } }), 1000);
+        if (!response || response.statusCode !== 200) {
+            print('init request failed: ' + (response ? response.statusCode : 'timeout'));
+            return undefined;
+        }
+        let payload = (response.text || '').trim();
+        if (!isIinaPlusHexPayload(payload)) {
+            print('init payload invalid');
+            return undefined;
+        }
+        return payload;
     } catch (e) {
-        print('decode iinaPlusArgs failed: ' + e);
+        // IINA rejects with the response dict ({statusCode, reason, text}), not an Error
+        print('init request error: ' + (e && e.statusCode !== undefined ? e.statusCode : e));
         return undefined;
     }
+}
 
-    markIinaPlusArgsConsumed();
-
-    print('iinaPlusValue' + iinaPlusValue);
-    print('iina plus opts: ' + JSON.stringify(opts));
-
-    let mpvVer = iina.core.getVersion().mpv;
-    print('mpv version: ' + mpvVer);
-
-    return opts;
+function decodeIinaPlusPayload(payload) {
+    return JSON.parse(hexToString(payload));
 }
 
 // read-only probe for the hook (controller queue): no consumption, no state
-function peekIinaPlusArgs() {
-    let iinaPlusValue = readIinaPlusValue();
-    if (!iinaPlusValue) {
+async function peekIinaPlusArgs(url) {
+    let payload = await fetchEndpointIinaPlusValue(url);
+    if (!payload) {
         return undefined;
     }
     try {
-        return decodeIinaPlusValue(iinaPlusValue);
+        return decodeIinaPlusPayload(payload);
     } catch (e) {
         print('peekIinaPlusArgs error: ' + e);
         return undefined;
@@ -192,16 +189,12 @@ function parseOpts() {
 
     let opts = hookArgsForMainThread;
     hookArgsForMainThread = undefined;
-    if (opts) {
-        markIinaPlusArgsConsumed();
-        print('iina plus opts (from hook): ' + JSON.stringify(opts));
-    } else {
-        opts = consumeIinaPlusArgs();
-    }
     if (!opts) {
         print("parseOpts: no iinaPlusArgs found");
         return;
     }
+    optsParsed = true;
+    print('iina plus opts (from hook): ' + JSON.stringify(opts));
 
     // hook missed the redirect (e.g. direct URL): fall back to one loadfile, never with undefined
     if (opts.urls && !loadHookDidRedirect()) {
@@ -608,7 +601,7 @@ var loadHookLoad, loadHookDidRedirect, loadHookApplyPendingAudio, loadHookReset;
         return result;
     };
 
-    function handleOnLoad() {
+    async function handleOnLoad() {
         pendingAudio = [];              // fresh option set per load
         pendingAudioReferrer = '';
 
@@ -628,14 +621,15 @@ var loadHookLoad, loadHookDidRedirect, loadHookApplyPendingAudio, loadHookReset;
             print('on_load: url mismatch with pending load. pending=' + pending.url);
         }
 
-        // (2) initial load: IINA opened the local endpoint → swap in the real URL (controller queue, mpv-only I/O)
+        // (2) initial load: IINA opened the local endpoint → fetch the payload
+        // by id, then swap in the real URL (controller queue, mpv-only I/O)
         if (!optsParsed && isEndpoint) {
-            var opts = peekIinaPlusArgs();
+            var opts = await peekIinaPlusArgs(url);
             if (!opts) {
                 print('on_load: keep original load, no iinaPlusArgs for endpoint');
                 return;
             }
-            hookArgsForMainThread = opts;   // hand over before the referrer write below overwrites the channel
+            hookArgsForMainThread = opts;   // hand over to parseOpts at file-loaded
             var realUrl = opts.urls ? opts.urls[opts.currentLine] : undefined;
             if (realUrl) {
                 print('on_load: redirect to ' + realUrl);
@@ -659,7 +653,7 @@ var loadHookLoad, loadHookDidRedirect, loadHookApplyPendingAudio, loadHookReset;
         // async callback must call next() exactly once, or this load hangs
         mpv.addHook('on_load', 10, async function (next) {
             try {
-                handleOnLoad();
+                await handleOnLoad();
             } catch (e) {
                 print('on_load error: ' + e);
             }
