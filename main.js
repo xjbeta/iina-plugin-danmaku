@@ -1,5 +1,18 @@
 // ---------------------------------------------------------------------------
-// Module Setup — references, plugin dependencies & state
+// Danmaku — IINA plugin, outer script
+//
+// One payload per file is produced and consumed on two sides:
+//
+//   on_load hook (mpv controller queue)
+//     resolves the iina-plus endpoint, fetches iinaPlusArgs from GET /init,
+//     applies per-file options, redirects stream-open-filename, then hands the
+//     parsed payload to the main thread.
+//
+//   main thread (start-file, overlay, menu, observers)
+//     consumes that payload exactly once and drives the danmaku overlay.
+//
+// /init is async, so mpv.start-file may win the race. Both sides go through
+// consumeHandoff(); `handoff.applied` keeps a payload from landing twice.
 // Design doc: Ytdl-Option-Loading-and-IINA-Open-Flow-zh-en.md
 // ---------------------------------------------------------------------------
 /// <reference path="node_modules/iina-plugin-definition/iina/index.d.ts" />
@@ -8,31 +21,43 @@ const { core, console, event, mpv, http, menu, overlay, preferences, utils, file
 
 const instanceID = (Math.random() + 1).toString(36).substring(3);
 
-var iinaPlusOpts;
-var optsParsed = false;
-
-// iinaPlusArgs parsed in on_load, handed to start-file for one-time consumption (doc §3)
-var hookArgsForMainThread;
-
-var danmakuWebLoaded = false;
-var overlayShowing = false;
-var mpvPaused = false;
-var danmakuWebInited = false;
-
-var stopped = true;
-
-// start-file may fire before the async /init fetch returns; parseOpts then has
-// nothing to consume and no second start-file follows a redirect (doc §3)
-var startFileSeen = false;
-
-// invalidates an in-flight on_load /init result when a newer load starts
-var onLoadGeneration = 0;
-
-// in-flight plugin reload; swallows the mpv.end-file that follows it
-var mpvReloading = false;
+print('plugin loaded  instance=' + instanceID + '  mpv=' + core.getVersion().mpv);
 
 // ---------------------------------------------------------------------------
-// Utility — logging & hex encode/decode (iina-plus protocol compatible)
+// State
+// ---------------------------------------------------------------------------
+
+// Payload applied to the current file: menu, overlay init, quality switching.
+var iinaPlusOpts;
+
+// One payload per load: the hook writes `args`, the main thread takes it.
+var handoff = {
+    args: undefined,        // parsed iinaPlusArgs waiting to be applied
+    applied: false,         // this file already consumed a payload
+    generation: 0           // /init results from a superseded load are dropped
+};
+
+// Overlay / danmaku session state.
+var danmakuWebLoaded = false;
+var danmakuWebInited = false;
+var overlayShowing = false;
+var mpvPaused = false;
+
+// No file is active. Cleared at start-file (the hook's late handoff uses it to
+// know start-file already ran) and set again in deinit().
+var stopped = true;
+
+// In-flight plugin reload; swallow the mpv.end-file that follows it.
+var mpvReloading = false;
+
+// Observers.
+var windowScaleListenerID, timePosListenerID;
+var windowMainListenerID;
+var visibilityPollTimer;
+const VISIBILITY_POLL_MS = 500;
+
+// ---------------------------------------------------------------------------
+// Utilities
 // ---------------------------------------------------------------------------
 function print(str) {
     console.log('[' + instanceID + '] ' + str);
@@ -56,7 +81,148 @@ function removeOpts() {
 };
 
 // ---------------------------------------------------------------------------
-// Overlay & Danmaku Layer — show/hide, load/unload, XML file
+// iina-plus endpoint protocol — GET /init?id=<uuid>
+// ---------------------------------------------------------------------------
+// Player URL: http://127.0.0.1:<port>/video.mp4?id=<uuid>. The same local
+// server answers /init with the hex payload; no payload ever travels in the
+// URL, mpv options or the media request.
+const ENDPOINT_PATTERN = /^https?:\/\/127\.0\.0\.1:(\d+)\/video\.mp4(?:\?|$)/;
+
+function isEndpointUrl(url) {
+    return ENDPOINT_PATTERN.test(url || '');
+};
+
+function endpointArgsInfo(url) {
+    let m = ENDPOINT_PATTERN.exec(url || '');
+    if (!m) {
+        return undefined;
+    }
+    let idm = /[?&]id=([^&]+)/.exec(url);
+    if (!idm) {
+        return undefined;
+    }
+    return { 'port': m[1], 'id': decodeURIComponent(idm[1]) };
+}
+
+function withTimeout(promise, ms) {
+    return Promise.race([
+        promise,
+        new Promise(function (resolve) {
+            setTimeout(function () { resolve(undefined); }, ms);
+        })
+    ]);
+}
+
+// payload = stringToHex() output; validate before hexToString
+function isIinaPlusHexPayload(payload) {
+    return !!payload && payload.length % 2 === 0 && /^[0-9a-fA-F]+$/.test(payload);
+}
+
+async function fetchInitPayload(url) {
+    let info = endpointArgsInfo(url);
+    if (!info) {
+        return undefined;
+    }
+    let u = 'http://127.0.0.1:' + info.port + '/init';
+    try {
+        let response = await withTimeout(http.get(u, { params: { 'id': info.id } }), 1000);
+        if (!response || response.statusCode !== 200) {
+            print('init request failed: ' + (response ? response.statusCode : 'timeout'));
+            return undefined;
+        }
+        let payload = (response.text || '').trim();
+        if (!isIinaPlusHexPayload(payload)) {
+            print('init payload invalid');
+            return undefined;
+        }
+        return payload;
+    } catch (e) {
+        // IINA rejects with the response dict ({statusCode, reason, text}), not an Error
+        print('init request error: ' + (e && e.statusCode !== undefined ? e.statusCode : e));
+        return undefined;
+    }
+}
+
+function decodeIinaPlusPayload(payload) {
+    return JSON.parse(hexToString(payload));
+}
+
+// Read-only: the hook only resolves the payload; applying it belongs to the
+// main thread (consumeHandoff).
+async function resolveIinaPlusArgs(url) {
+    let payload = await fetchInitPayload(url);
+    if (!payload) {
+        return undefined;
+    }
+    try {
+        return decodeIinaPlusPayload(payload);
+    } catch (e) {
+        print('resolveIinaPlusArgs error: ' + e);
+        return undefined;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Payload handoff — applied once per file
+// ---------------------------------------------------------------------------
+// The hook parks the parsed payload in handoff.args. start-file consumes it on
+// the normal path; when start-file already ran before /init returned, the hook
+// calls consumeHandoff(true) after leaving the controller queue. handoff.applied
+// makes the two paths mutually exclusive.
+function applyIinaPlusArgs(opts) {
+    iinaPlusOpts = opts;
+    iinaPlusOpts.mpvScript = undefined;
+    switch (opts.type) {
+        case 0: // 0 ws
+        case 1: // 1 xmlFile
+            loadDanmaku();
+            break;
+        default: // 2 none
+            break;
+    };
+};
+
+function consumeHandoff(late) {
+    if (handoff.applied) {
+        print('consumeHandoff ignored: already applied (' + mpv.getString('path') + ')');
+        return;
+    }
+    let opts = handoff.args;
+    handoff.args = undefined;
+    if (!opts) {
+        print('consumeHandoff: no iinaPlusArgs found');
+        return;
+    }
+    handoff.applied = true;
+    print('iina plus opts (from hook' + (late ? ', late' : '') + '): ' + JSON.stringify(opts));
+
+    // Hook missed the redirect (e.g. direct URL): fall back to one loadfile,
+    // never with undefined. A late payload must not load the file again.
+    if (!late && opts.urls && !loadHookDidRedirect()) {
+        let realUrl = opts.urls[opts.currentLine];
+        if (realUrl) {
+            mpvLoadfile(realUrl, opts.mpvScript);
+        } else {
+            print('consumeHandoff: no url for currentLine=' + opts.currentLine + ', skip fallback loadfile');
+        }
+    }
+
+    applyIinaPlusArgs(opts);
+
+    // start-file built the menu without opts; rebuild it with quality/line items
+    if (late) {
+        initMenuItems();
+    }
+};
+
+// bare loadfile; per-file options are applied by the load hook in on_load
+function mpvLoadfile(url, opts) {
+    mpvReloading = true;
+    loadHookLoad(url, opts);
+};
+
+// ---------------------------------------------------------------------------
+// Overlay — show/hide, load/unload, XML file
 // ---------------------------------------------------------------------------
 function showOverlay(osc=true) {
     overlay.show();
@@ -95,154 +261,12 @@ function unloadDanmaku() {
 function loadXMLFile(path) {
     print('loadXMLFile.path: ' + path);
     loadDanmaku();
-    const content = iina.file.read(path);
+    const content = file.read(path);
     return stringToHex(content);
 };
 
 // ---------------------------------------------------------------------------
-// Parse & Load — decode iinaPlus args, dispatch mpv loadfile
-// ---------------------------------------------------------------------------
-// payload = stringToHex() output; channel may be dirtied, so validate before hexToString (doc §3)
-function isIinaPlusHexPayload(payload) {
-    return !!payload && payload.length % 2 === 0 && /^[0-9a-fA-F]+$/.test(payload);
-}
-
-// The player URL is http://127.0.0.1:<port>/video.mp4?id=<uuid>. Ask the same
-// local server that serves the endpoint for the payload; no payload ever
-// travels in the URL, mpv options, or the media request.
-function endpointArgsInfo(url) {
-    let m = /^https?:\/\/127\.0\.0\.1:(\d+)\/video\.mp4(?:\?|$)/.exec(url || '');
-    if (!m) {
-        return undefined;
-    }
-    let idm = /[?&]id=([^&]+)/.exec(url);
-    if (!idm) {
-        return undefined;
-    }
-    return { 'port': m[1], 'id': decodeURIComponent(idm[1]) };
-}
-
-function withTimeout(promise, ms) {
-    return Promise.race([
-        promise,
-        new Promise(function (resolve) {
-            setTimeout(function () { resolve(undefined); }, ms);
-        })
-    ]);
-}
-
-async function fetchEndpointIinaPlusValue(url) {
-    let info = endpointArgsInfo(url);
-    if (!info) {
-        return undefined;
-    }
-    let u = 'http://127.0.0.1:' + info.port + '/init';
-    try {
-        let response = await withTimeout(iina.http.get(u, { params: { 'id': info.id } }), 1000);
-        if (!response || response.statusCode !== 200) {
-            print('init request failed: ' + (response ? response.statusCode : 'timeout'));
-            return undefined;
-        }
-        let payload = (response.text || '').trim();
-        if (!isIinaPlusHexPayload(payload)) {
-            print('init payload invalid');
-            return undefined;
-        }
-        return payload;
-    } catch (e) {
-        // IINA rejects with the response dict ({statusCode, reason, text}), not an Error
-        print('init request error: ' + (e && e.statusCode !== undefined ? e.statusCode : e));
-        return undefined;
-    }
-}
-
-function decodeIinaPlusPayload(payload) {
-    return JSON.parse(hexToString(payload));
-}
-
-// read-only probe for the hook (controller queue): no consumption, no state
-async function peekIinaPlusArgs(url) {
-    let payload = await fetchEndpointIinaPlusValue(url);
-    if (!payload) {
-        return undefined;
-    }
-    try {
-        return decodeIinaPlusPayload(payload);
-    } catch (e) {
-        print('peekIinaPlusArgs error: ' + e);
-        return undefined;
-    }
-}
-
-function applyIinaPlusArgs(opts) {
-    iinaPlusOpts = opts;
-    iinaPlusOpts.mpvScript = undefined;
-    switch(opts.type) {
-        case 0: // 0 ws
-        case 1: // 1 xmlFile
-            loadDanmaku();
-            break;
-        default: // 2 none
-            break;
-    };
-};
-
-function parseOpts() {
-
-    if (optsParsed) {
-        print("parseOpts ignore: " + mpv.getString('path'));
-        return;
-    }
-
-    let opts = hookArgsForMainThread;
-    hookArgsForMainThread = undefined;
-    if (!opts) {
-        print("parseOpts: no iinaPlusArgs found");
-        return;
-    }
-    optsParsed = true;
-    print('iina plus opts (from hook): ' + JSON.stringify(opts));
-
-    // hook missed the redirect (e.g. direct URL): fall back to one loadfile, never with undefined
-    if (opts.urls && !loadHookDidRedirect()) {
-        let realUrl = opts.urls[opts.currentLine];
-        if (realUrl) {
-            mpvLoadfile(realUrl, opts.mpvScript);
-        } else {
-            print('parseOpts: no url for currentLine=' + opts.currentLine + ', skip fallback loadfile');
-        }
-    }
-
-    applyIinaPlusArgs(opts);
-};
-
-// Late handover: the /init fetch can lose the race against start-file. In that
-// case parseOpts already ran with no payload and a redirect issues no second
-// start-file, so the hook applies the payload itself once it arrives.
-function applyLateHookOpts() {
-    if (optsParsed) {
-        return;
-    };
-    let opts = hookArgsForMainThread;
-    if (!opts) {
-        return;
-    };
-    hookArgsForMainThread = undefined;
-    optsParsed = true;
-    print('iina plus opts (from hook, late): ' + JSON.stringify(opts));
-    applyIinaPlusArgs(opts);
-    // start-file built the menu without opts; rebuild it with quality/line items
-    initMenuItems();
-};
-
-// bare loadfile; per-file options are applied by the Load Hook in on_load
-function mpvLoadfile(url, opts) {
-    mpvReloading = true;
-    loadHookLoad(url, opts);
-};
-
-// ---------------------------------------------------------------------------
-// Danmaku Web — init webview with options & preferences
+// Danmaku Web — init webview with payload & preferences
 // ---------------------------------------------------------------------------
 function initDanmakuWeb() {
     if (iinaPlusOpts === undefined) {
@@ -259,24 +283,24 @@ function initDanmakuWeb() {
             return;
     };
 
-    iinaPlusOpts.dmOpacity = iina.preferences.get('dmOpacity');
-    iinaPlusOpts.dmSpeed = iina.preferences.get('dmSpeed');
-    iinaPlusOpts.dmFont = iina.preferences.get('dmFont');
+    iinaPlusOpts.dmOpacity = preferences.get('dmOpacity');
+    iinaPlusOpts.dmSpeed = preferences.get('dmSpeed');
+    iinaPlusOpts.dmFont = preferences.get('dmFont');
 
     var blockList = [];
-    if (iina.preferences.get('blockTypeScroll') == 1) {
+    if (preferences.get('blockTypeScroll') == 1) {
         blockList.push('Scroll');
     };
-    if (iina.preferences.get('blockTypeTop') == 1) {
+    if (preferences.get('blockTypeTop') == 1) {
         blockList.push('Top');
     };
-    if (iina.preferences.get('blockTypeBottom') == 1) {
+    if (preferences.get('blockTypeBottom') == 1) {
         blockList.push('Bottom');
     };
-    if (iina.preferences.get('blockTypeColor') == 1) {
+    if (preferences.get('blockTypeColor') == 1) {
         blockList.push('Color');
     };
-    if (iina.preferences.get('blockTypeAdvanced') == 1) {
+    if (preferences.get('blockTypeAdvanced') == 1) {
         blockList.push('Advanced');
     };
     iinaPlusOpts.blockType = blockList.join(',');
@@ -300,7 +324,7 @@ function initMenuItems() {
     menu.removeAllItems();
     const danmakuMenuItem = menu.item("Danmaku");
     danmakuMenuItem.addSubMenuItem(menu.item("Select Danmaku File...", async () => {
-        let path = await iina.utils.chooseFile('Select Danmaku File...', {
+        let path = await utils.chooseFile('Select Danmaku File...', {
             'chooseDir': false,
             'allowedFileTypes': ['xml']
         });
@@ -353,7 +377,7 @@ function initMenuItems() {
 };
 
 // ---------------------------------------------------------------------------
-// Request — fetch new URL on quality/line change from iina-plus server
+// Request — fetch new URL on quality/line change from the iina-plus server
 // ---------------------------------------------------------------------------
 function requestNewUrl(quality, line) {
     print(quality + line);
@@ -361,9 +385,9 @@ function requestNewUrl(quality, line) {
     let u = 'http://127.0.0.1:' + iinaPlusOpts.port + '/video';
     let pars = {'url': iinaPlusOpts.rawUrl, 'key': quality, 'pluginAPI': '1'};
 
-    let timePos = iina.mpv.getNumber('time-pos');
+    let timePos = mpv.getNumber('time-pos');
 
-    iina.http.get(u, {params: pars}).then((response) => {
+    http.get(u, {params: pars}).then((response) => {
         let re = JSON.parse(hexToString(response.text));
         let urls = re.urls;
         var url;
@@ -390,15 +414,8 @@ function requestNewUrl(quality, line) {
 };
 
 // ---------------------------------------------------------------------------
-// Observers — mpv time-pos / window-scale listeners for overlay sync
+// Observers — time-pos / window-scale listeners, window visibility
 // ---------------------------------------------------------------------------
-var windowScaleListenerID, timePosListenerID;
-
-// two channels feed visibility: the window-main event and a low-frequency poll (covers Space switches)
-var windowMainListenerID;
-var visibilityPollTimer;
-const VISIBILITY_POLL_MS = 500;
-
 function reportVisibility() {
     overlay.postMessage("setHidden", { 'hidden': !core.window.visible });
 };
@@ -433,11 +450,11 @@ function setObserver(start) {
 
     function stop() {
         if (timePosListenerID) {
-            iina.event.off(timePosKey, timePosListenerID);
+            event.off(timePosKey, timePosListenerID);
             timePosListenerID = undefined;
         };
         if (windowScaleListenerID) {
-            iina.event.off(windowScaleKey, windowScaleListenerID);
+            event.off(windowScaleKey, windowScaleListenerID);
             windowScaleListenerID = undefined;
         };
     };
@@ -446,11 +463,11 @@ function setObserver(start) {
         print('Start Observers.');
         stop();
         if (iinaPlusOpts.type == 1) {
-            timePosListenerID = iina.event.on(timePosKey, (t) => {
+            timePosListenerID = event.on(timePosKey, (t) => {
                 overlay.postMessage("timeChanged", {'time': t});
             });
         };
-        windowScaleListenerID = iina.event.on(windowScaleKey, () => {
+        windowScaleListenerID = event.on(windowScaleKey, () => {
             overlay.postMessage("resizeWindow", {});
         });
         initObserverValues();
@@ -471,8 +488,7 @@ function initObserverValues() {
 // Lifecycle — teardown on end-file / stop
 // ---------------------------------------------------------------------------
 function deinit() {
-    optsParsed = false;
-    startFileSeen = false;
+    handoff.applied = false;
     if (stopped) {
         // before start-file, loadHookReset is skipped and the hook's handover may linger (guarded in handleOnLoad)
         print('deinit skipped: stopped=true (before start-file)');
@@ -491,18 +507,15 @@ function deinit() {
 };
 
 // ---------------------------------------------------------------------------
-// Event Registration — IINA / mpv lifecycle & state hooks
+// Event wiring — IINA / mpv lifecycle & state
 // ---------------------------------------------------------------------------
-
-print('plugin loaded  instance=' + instanceID + '  mpv=' + core.getVersion().mpv);
-
-iina.event.on("iina.plugin-overlay-loaded", () => {
+event.on("iina.plugin-overlay-loaded", () => {
     print('iina.plugin-overlay-loaded');
     initDanmakuWeb();
 });
 
 // audio-file can't be set via file-local-options (mpv 0.38 returned -3); attach pending external audio here
-iina.event.on("iina.file-loaded", () => {
+event.on("iina.file-loaded", () => {
     loadHookApplyPendingAudio();
 });
 
@@ -513,15 +526,14 @@ overlay.onMessage("checkVisibility", () => {
     overlay.postMessage("setHidden", { 'hidden': !visible });
 });
 
-iina.event.on("mpv.start-file", () => {
+event.on("mpv.start-file", () => {
     print('============================mpv.start-file============================');
     stopped = false;
-    startFileSeen = true;
-    parseOpts();
+    consumeHandoff(false);
     initMenuItems();
 });
 
-iina.event.on("mpv.end-file", () => {
+event.on("mpv.end-file", () => {
     print('============================mpv.end-file============================');
     if (mpvReloading) {
         mpvReloading = false;
@@ -530,21 +542,22 @@ iina.event.on("mpv.end-file", () => {
     deinit();
 });
 
-iina.event.on("mpv.pause.changed", (isPaused) => {
+event.on("mpv.pause.changed", (isPaused) => {
     overlay.postMessage("pauseChanged", {'isPaused': isPaused});
     mpvPaused = isPaused;
     setObserver(!isPaused);
 });
 
-iina.event.on("iina.pip.changed", (pip) => {
+event.on("iina.pip.changed", (pip) => {
     print("PIP: " + pip);
 });
 
 // ---------------------------------------------------------------------------
 // Load Hook — on_load: redirect + per-file options
 // ---------------------------------------------------------------------------
-// Registered on module evaluation (before any load). Why a hook and how the
-// parsed args are handed over: doc §1 / §3.
+// Registered on module evaluation, before any load. The hook runs on the mpv
+// controller queue and only reads/writes mpv state; everything that touches the
+// overlay is handed to the main thread through consumeHandoff().
 // ---------------------------------------------------------------------------
 var loadHookLoad, loadHookDidRedirect, loadHookApplyPendingAudio, loadHookReset;
 (function () {
@@ -552,9 +565,6 @@ var loadHookLoad, loadHookDidRedirect, loadHookApplyPendingAudio, loadHookReset;
     var redirected = false;         // initial load already redirected → start-file skips fallback load
     var pendingAudio = [];          // audio files to attach via audio-add after file-loaded
     var pendingAudioReferrer = '';  // global referrer written before attaching tracks
-
-    // iina-plus local endpoint (/huya/<uuid>.flv is playable as-is, never redirect)
-    var endpointPattern = /^https?:\/\/127\.0\.0\.1:\d+\/video\.mp4/;
 
     // write target: probe `file-local-options/<name>` first, else global — mpv.set failures are
     // silent on the IINA side (return code dropped), so probing is the only reliable distinction
@@ -630,12 +640,11 @@ var loadHookLoad, loadHookDidRedirect, loadHookApplyPendingAudio, loadHookReset;
     };
 
     async function handleOnLoad() {
-        var generation = ++onLoadGeneration;
+        var generation = ++handoff.generation;
         pendingAudio = [];              // fresh option set per load
         pendingAudioReferrer = '';
 
         var url = mpv.getString('stream-open-filename');
-        var isEndpoint = endpointPattern.test(url);
         print('on_load: ' + url);
 
         // (1) plugin-initiated load → apply the registered per-file options
@@ -650,11 +659,12 @@ var loadHookLoad, loadHookDidRedirect, loadHookApplyPendingAudio, loadHookReset;
             print('on_load: url mismatch with pending load. pending=' + pending.url);
         }
 
-        // (2) initial load: IINA opened the local endpoint → fetch the payload
-        // by id, then swap in the real URL (controller queue, mpv-only I/O)
-        if (!optsParsed && isEndpoint) {
-            var opts = await peekIinaPlusArgs(url);
-            if (generation !== onLoadGeneration) {
+        // (2) initial load: IINA opened the local endpoint (/huya/<uuid>.flv is
+        // playable as-is, never redirect) → fetch the payload by id, then swap
+        // in the real URL
+        if (!handoff.applied && isEndpointUrl(url)) {
+            var opts = await resolveIinaPlusArgs(url);
+            if (generation !== handoff.generation) {
                 print('on_load: stale /init result dropped');
                 return;
             }
@@ -662,29 +672,29 @@ var loadHookLoad, loadHookDidRedirect, loadHookApplyPendingAudio, loadHookReset;
                 print('on_load: keep original load, no iinaPlusArgs for endpoint');
                 return;
             }
-            hookArgsForMainThread = opts;   // hand over to parseOpts at file-loaded
+            handoff.args = opts;        // hand over to consumeHandoff at start-file
             var realUrl = opts.urls ? opts.urls[opts.currentLine] : undefined;
             if (realUrl) {
                 print('on_load: redirect to ' + realUrl);
-                applyPerFileOptions(opts.mpvScript);   // apply options (incl. referrer) before swapping the URL
+                applyPerFileOptions(opts.mpvScript);   // options (incl. referrer) before swapping the URL
                 mpv.set('stream-open-filename', realUrl);
                 redirected = true;
             } else if (opts.urls) {
                 print('on_load: no url for currentLine=' + opts.currentLine + ', keep original load');
             }
             // start-file can precede this async fetch; no second start-file follows
-            // a redirect, so consume the payload here when parseOpts missed it
-            if (startFileSeen) {
+            // a redirect, so apply the payload here when start-file already ran
+            if (!stopped) {
                 // leave the load hook before touching the overlay; a start-file
-                // arriving in between wins and parseOpts consumes the payload
-                setTimeout(applyLateHookOpts, 0);
+                // arriving in between wins and consumes the payload first
+                setTimeout(function () { consumeHandoff(true); }, 0);
             }
             return;
         }
 
         // unrelated load (local file / direct URL): clear lingering state — a load failing
-        // before start-file can otherwise leave hook args, pending and redirected set
-        hookArgsForMainThread = undefined;
+        // before start-file can otherwise leave handoff args, pending and redirected set
+        handoff.args = undefined;
         pending = null;
         redirected = false;
     };
@@ -733,7 +743,7 @@ var loadHookLoad, loadHookDidRedirect, loadHookApplyPendingAudio, loadHookReset;
     loadHookReset = function () {
         pending = null;
         redirected = false;
-        hookArgsForMainThread = undefined;
+        handoff.args = undefined;
         pendingAudio = [];
         pendingAudioReferrer = '';
     };
