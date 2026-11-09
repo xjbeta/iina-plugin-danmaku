@@ -21,6 +21,13 @@ var danmakuWebInited = false;
 
 var stopped = true;
 
+// start-file may fire before the async /init fetch returns; parseOpts then has
+// nothing to consume and no second start-file follows a redirect (doc §3)
+var startFileSeen = false;
+
+// invalidates an in-flight on_load /init result when a newer load starts
+var onLoadGeneration = 0;
+
 // in-flight plugin reload; swallows the mpv.end-file that follows it
 var mpvReloading = false;
 
@@ -207,6 +214,25 @@ function parseOpts() {
     }
 
     applyIinaPlusArgs(opts);
+};
+
+// Late handover: the /init fetch can lose the race against start-file. In that
+// case parseOpts already ran with no payload and a redirect issues no second
+// start-file, so the hook applies the payload itself once it arrives.
+function applyLateHookOpts() {
+    if (optsParsed) {
+        return;
+    };
+    let opts = hookArgsForMainThread;
+    if (!opts) {
+        return;
+    };
+    hookArgsForMainThread = undefined;
+    optsParsed = true;
+    print('iina plus opts (from hook, late): ' + JSON.stringify(opts));
+    applyIinaPlusArgs(opts);
+    // start-file built the menu without opts; rebuild it with quality/line items
+    initMenuItems();
 };
 
 // bare loadfile; per-file options are applied by the Load Hook in on_load
@@ -446,6 +472,7 @@ function initObserverValues() {
 // ---------------------------------------------------------------------------
 function deinit() {
     optsParsed = false;
+    startFileSeen = false;
     if (stopped) {
         // before start-file, loadHookReset is skipped and the hook's handover may linger (guarded in handleOnLoad)
         print('deinit skipped: stopped=true (before start-file)');
@@ -489,6 +516,7 @@ overlay.onMessage("checkVisibility", () => {
 iina.event.on("mpv.start-file", () => {
     print('============================mpv.start-file============================');
     stopped = false;
+    startFileSeen = true;
     parseOpts();
     initMenuItems();
 });
@@ -602,6 +630,7 @@ var loadHookLoad, loadHookDidRedirect, loadHookApplyPendingAudio, loadHookReset;
     };
 
     async function handleOnLoad() {
+        var generation = ++onLoadGeneration;
         pendingAudio = [];              // fresh option set per load
         pendingAudioReferrer = '';
 
@@ -625,6 +654,10 @@ var loadHookLoad, loadHookDidRedirect, loadHookApplyPendingAudio, loadHookReset;
         // by id, then swap in the real URL (controller queue, mpv-only I/O)
         if (!optsParsed && isEndpoint) {
             var opts = await peekIinaPlusArgs(url);
+            if (generation !== onLoadGeneration) {
+                print('on_load: stale /init result dropped');
+                return;
+            }
             if (!opts) {
                 print('on_load: keep original load, no iinaPlusArgs for endpoint');
                 return;
@@ -638,6 +671,13 @@ var loadHookLoad, loadHookDidRedirect, loadHookApplyPendingAudio, loadHookReset;
                 redirected = true;
             } else if (opts.urls) {
                 print('on_load: no url for currentLine=' + opts.currentLine + ', keep original load');
+            }
+            // start-file can precede this async fetch; no second start-file follows
+            // a redirect, so consume the payload here when parseOpts missed it
+            if (startFileSeen) {
+                // leave the load hook before touching the overlay; a start-file
+                // arriving in between wins and parseOpts consumes the payload
+                setTimeout(applyLateHookOpts, 0);
             }
             return;
         }
