@@ -17,6 +17,41 @@ function hexToString(hex) {
     return decodeURIComponent('%' + hex.match(/.{1,2}/g).join('%'));
 };
 
+// Defense in depth: the plugin depends on a released CCL tarball, so an older
+// build may still have the non-terminating clear(). Its `while (runline.length)
+// runline[0].finish()` can spin forever when a comment is already marked
+// finished (CssScrollComment.finish() early-returns) but still sits in runline.
+// That is a hard WebContent hang. Keep clear() terminating regardless of the
+// CCL build that happens to be installed.
+(function hardenCommentManagerClear() {
+    if (typeof CommentManager === 'undefined' || !CommentManager.prototype) {
+        return;
+    }
+    var proto = CommentManager.prototype;
+    if (proto.__iinaSafeClear) {
+        return;
+    }
+    proto.__iinaSafeClear = true;
+    proto.clear = function () {
+        var pending = this.runline ? this.runline.slice() : [];
+        if (this.runline) {
+            this.runline.length = 0;
+        }
+        for (var i = 0; i < pending.length; i++) {
+            var cmt = pending[i];
+            try {
+                if (cmt._finished) {
+                    cmt._finished = false;
+                }
+                cmt.finish();
+            } catch (e) {
+                console.error('CommentManager.clear: failed to finish comment', e);
+            }
+        }
+        this.dispatchEvent('clear');
+    };
+})();
+
 // ---- Danmaku play/visibility state ----
 //
 // Two independent truths decide whether danmaku should render:
@@ -400,11 +435,9 @@ function initWebsocket(port){
     console.log('initWebsocket');
 }
 
-// Visibility — WKWebView's own signal (fast path for occlusion/changes).
-// IINA side's window-main.changed provides the cross-check via occlusionState.
-
-document.addEventListener("visibilitychange", () => {
-    hiddenByWebview = document.hidden;
-    applyDanmakuState();
-    console.log('visibilitychange: hidden=' + document.hidden);
-});
+// Visibility is driven exclusively by the IINA side: `iina.window-main.changed`
+// plus the 500 ms poll in main.js. Do not listen to WKWebView's
+// `visibilitychange` here. It can fire during overlay teardown/reload, and
+// running clear()/start() from that event has hung the WebContent process at
+// 100% CPU before (see commit 1f1fda5). The IINA side's occlusionState is the
+// authoritative signal and already covers background/occlusion changes.
